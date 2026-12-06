@@ -1,0 +1,69 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# BCM63138 DSL (FRITZ!Box 7582): load bcm63138-dsl, boot the PHY with /lib/firmware/adsl_phy_anxa.bin and start
+# line 0 in the stock order (ConnectionStart, ConnectionStop, ConnectionStart). Showtime brings ptm0 up.
+#
+# Boot start (2026-12-06): enabled with /etc/dsl-autostart (shipped by uci-defaults 98-dsl-autostart). The bring-up
+# runs in the background, so a PHY problem can never stall the rest of the boot: SSH stays reachable, remove the
+# flag and reboot. After link-up the WAN (PPPoE on ptm0.10) is (re)brought up.
+
+START=95
+STOP=10
+EXTRA_COMMANDS="status"
+EXTRA_HELP="status	Print the DSL state (booted, link, rates)"
+
+dsl_dev() {
+	for d in /sys/bus/platform/drivers/bcm63138-dsl/*/; do
+		[ -e "$d/state" ] && { echo "${d%/}"; return 0; }
+	done
+	return 1
+}
+
+boot() {
+	[ -f /etc/dsl-autostart ] || { logger -t dsl "not started at boot (no /etc/dsl-autostart)"; return 0; }
+	( start; wait_link ) &
+}
+
+# After Showtime: the WAN dial may have been tried and failed before the PHY was up, so bring it up again.
+wait_link() {
+	local d i=0
+	while [ $i -lt 180 ]; do
+		sleep 1; i=$((i + 1))
+		d=$(dsl_dev) || continue
+		case "$(cat "$d/state")" in
+			*"link up"*) logger -t dsl "link up after ${i}s: $(cat "$d/state")"
+				# a plain ifup leaves netifd's pre-link pending pppd in place (PADO timeouts); cycle it
+				ifdown wan 2>/dev/null; sleep 2; ifup wan 2>/dev/null; return 0;;
+		esac
+	done
+	logger -t dsl "no link after 180s: $(cat "$(dsl_dev)" 2>/dev/null)"
+}
+
+start() {
+	local d i
+	grep -q '^bcm63138_dsl ' /proc/modules || modprobe bcm63138_dsl || { logger -t dsl "modprobe failed"; return 1; }
+	i=0; while ! d=$(dsl_dev) && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	[ -n "$d" ] || { logger -t dsl "no bcm63138-dsl device"; return 1; }
+	ip link set ptm0 up 2>/dev/null
+	case "$(cat "$d/state")" in "booted 1"*) logger -t dsl "already running: $(cat "$d/state")"; return 0;; esac
+	echo 1 > "$d/boot" || { logger -t dsl "PHY boot failed"; return 1; }
+	sleep 2
+	echo 0 > "$d/start"; sleep 2
+	echo 0 > "$d/stop"; sleep 1
+	echo 0 > "$d/start"
+	logger -t dsl "started: $(cat "$d/state")"
+}
+
+stop() {
+	local d
+	d=$(dsl_dev) || return 0
+	echo 0 > "$d/stop" 2>/dev/null
+	echo 0 > "$d/boot"
+	logger -t dsl "stopped: $(cat "$d/state")"
+}
+
+status() {
+	local d
+	d=$(dsl_dev) || { echo "not loaded"; return 1; }
+	cat "$d/state"
+}

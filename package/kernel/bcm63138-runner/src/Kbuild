@@ -1,0 +1,17 @@
+# BCM63138 runner (RDP) driver: Broadcom GPL sources (bcm/) + mainline glue
+obj-m += bcm63138-runner.o
+
+RDP_SRCS := data_path_init.o rdp_drv_bbh.o rdp_drv_bpm.o rdp_drv_ih.o rdp_drv_sbpm.o \
+	rdp_bbh_arrays.o rdp_dma_arrays.o rdp_runner_arrays.o \
+	rdd_init.o rdd_common.o rdd_cpu.o rdd_tm.o rdd_bridge.o rdd_lookup_engine.o \
+	rdd_interworking.o rdd_utils.o rdd_service_queues.o rdd_router.o rdd_dhd_init.o unimac_drv_impl1.o \
+	runner_fw_a.o runner_fw_b.o runner_fw_c.o runner_fw_d.o \
+	predict_runner_fw_a.o predict_runner_fw_b.o predict_runner_fw_c.o predict_runner_fw_d.o
+
+bcm63138-runner-y := glue/runner_main.o glue/compat.o $(addprefix bcm/,$(RDP_SRCS))
+
+ccflags-y := -I$(src)/compat -I$(src)/bcm -I$(src)/rdpa_inc -I$(src)/rdpa_inc/autogen -I$(src)/bdmf_inc -I$(src)/fw_inc \
+	-DDSL_63138 -DCONFIG_BCM963138 -DLEGACY_RDP -DCONFIG_DHD_RUNNER -DCONFIG_WLAN_MCAST -DCONFIG_BCM_SPDSVC_SUPPORT -D_BYTE_ORDER_LITTLE_ENDIAN_ -DLINUX_KERNEL \
+	-DBDMF_SYSTEM_LINUX -include $(src)/compat/rdp_compat.h \
+	-Wno-error -Wno-unused-variable -Wno-unused-function -Wno-missing-prototypes -Wno-missing-declarations \
+	-Wno-unused-but-set-variable -Wno-implicit-fallthrough -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast

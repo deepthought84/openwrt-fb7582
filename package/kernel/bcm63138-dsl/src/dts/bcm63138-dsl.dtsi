@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/gpio/gpio.h>
+/*
+ * DSL PHY for BCM63138 (FRITZ!Box 7582), for use with bcm63138-dsl.
+ * Include from the board .dts after bcm63138.dtsi.
+ *
+ * dsl_phy_mem is the same window AVM's 7.18 kernel reserves as "adsl"
+ * (read from the box: phys 0x07d00000 size 0x300000, page 0x07800000).
+ * The low-mem region is not used by the stock boot (no request seen), placeholder.
+ * Rules (enforced by the driver at probe):
+ *   dsl_phy_mem:    covers page+5MiB .. page+8MiB of an 8 MiB page, end <= 512 MiB
+ *   dsl_phy_lowmem: end <= 16 MiB, bit 21 (0x200000) clear in start and end
+ *                   -> must sit in the lower 2 MiB of a 4 MiB block,
+ *                      and must not overlap the kernel image
+ */
+
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		dsl_phy_mem: dsl-phy@7d00000 {
+			reg = <0x07d00000 0x00300000>;	/* as stock "adsl" */
+			no-map;
+		};
+
+		dsl_phy_lowmem: dsl-phy-lowmem@c00000 {
+			reg = <0x00c00000 0x00040000>;	/* 12 MiB + 256 KiB, TO VERIFY */
+			no-map;
+		};
+	};
+};
+
+/* the 63138 AXI bus node has no label in mainline */
+&{/axi@80000000} {
+	dsl: dsl@656000 {
+		compatible = "brcm,bcm63138-dsl";
+		/*
+		 * LMEM: mainline's AXI bus window ends at 0x80784000, so at most 0x84000
+		 * fits; this may well be the real LMEM size. TO VERIFY on hardware.
+		 */
+		reg = <0x656000 0x1000>, <0x700000 0x84000>;
+		reg-names = "phy", "lmem";
+		interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;	/* INTERRUPT_ID_VDSL = 72 */
+		memory-region = <&dsl_phy_mem>, <&dsl_phy_lowmem>;
+		memory-region-names = "phy", "lowmem";
+		brcm,pmb = <&pmb0>;
+		brcm,dual-phy-mips;	/* 7582: 63138 rev B0 (bcmxtmcfg: "ChipId Rev-b0") */
+		firmware-name = "adsl_phy_anxa.bin";	/* G.fast + VDSL2 (Annex B band plan via config) */
+		/* 7582 board params (read via AVM's BpGet* on the box): afe ids, LD relay bp 0x0003,
+		 * G.fast LD pin bp 0x8034 (0x8000 = active low). Stock: LD on at init, then
+		 * relay on + LD pin inactive after PHY boot (HWRevision 228 polarity). */
+		brcm,afe-ids = <0x60800100 0x50808100>;
+		ld-relay-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+		gfast-ld-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
+		status = "disabled";
+	};
+};

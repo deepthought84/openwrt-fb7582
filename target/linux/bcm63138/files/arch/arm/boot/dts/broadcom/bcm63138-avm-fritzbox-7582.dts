@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/* AVM FRITZ!Box 7582 (BCM63138 B0, 512 MiB): minimal board file for the first boot tests */
+/dts-v1/;
+
+#include "bcm63138.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	model = "AVM FRITZ!Box 7582";
+	compatible = "avm,fritzbox-7582", "brcm,bcm63138", "brcm,bcmbca";
+
+	chosen {
+		bootargs = "console=ttyS0,115200 earlycon panic=5 rdinit=/init";
+		stdout-path = &serial0;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* boot log for tests without console: last MiB of AVM's "adsl" window, which FRITZ!OS
+		 * does not map (not System RAM there) -> readable via /dev/mem after a warm reset */
+		/* test scratch: runner SRAM snapshot written by bcm63138-runner (test 12), read back from
+		 * FRITZ!OS after the warm reboot (FRITZ!OS leaves 0x07d00000-0x07ffffff alone) */
+		rdp-snap@7e00000 {
+			reg = <0x07e00000 0x100000>;
+			no-map;
+		};
+
+		ramoops@7f00000 {
+			compatible = "ramoops";
+			reg = <0x07f00000 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+		};
+
+		/* runner (RDP) memory, same place and size as FRITZ!OS ("mc" + "tm", bcm63138-runner test
+		 * driver): mc 8 MiB directly below tm 34 MiB, so data_path_init can merge them. no-map: the
+		 * driver maps both write-combined (no cache maintenance per TX frame) and translates
+		 * Broadcom's VIRT_TO_PHYS itself. */
+		rdp-mc@5200000 {
+			reg = <0x05200000 0x00800000>;
+			no-map;
+		};
+
+		rdp-tm@5a00000 {
+			reg = <0x05a00000 0x02200000>;
+			no-map;
+		};
+
+		/* DSL PHY SDRAM: upper 3 MiB of an 8 MiB page (bcm63138-dsl rule). Stock uses 0x07d00000, which
+		 * the test kernel keeps for rdp-snap/ramoops, so the next free page is used: 0x0f800000. */
+		dsl_phy_mem: dsl-phy@fd00000 {
+			reg = <0x0fd00000 0x00300000>;
+			no-map;
+		};
+
+		/* PHY low-memory request (below 16 MiB, bit 21 clear at start and end): 0xd80000-0xdc0000, the top of
+		 * the last such window above the kernel image (OpenWrt kernel _end 0xcce268, 2026-12-06; 0xc00000 was
+		 * inside the kernel's data). bcm63138-dsl refuses to probe if the kernel image grows into it. */
+		dsl_phy_lowmem: dsl-phy-lowmem@d80000 {
+			reg = <0x00d80000 0x00040000>;
+			no-map;
+		};
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x20000000>;
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
+
+/* line-driver relay (GPIO 3) and G.fast line-driver enable (GPIO 52), used by bcm63138-dsl */
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+/* NAND 512 MiB, layout as passed by EVA (urlader env mtd1..mtd6) and FRITZ!OS 7.18, offsets checked against the
+ * FRITZ!OS mtd backups (test 45, sha256 of the regions read over this driver). No nand-on-flash-bbt (a missing
+ * BBT would be written to flash). The #WP pin is not connected: with WP asserted the chip still reports "not
+ * protected" (status 0xc0 instead of 0x40, test 45), and FRITZ!OS (Broadcom brcmnand_base.c) never drives it.
+ * Writable: kernel slot 0 (OpenWrt) and ubi (approved 2026-12-05). nvram, kernel-fritzos, urlader, tffs: read-only. */
+&nand_controller {
+	status = "okay";
+	brcm,wp-not-connected;
+};
+
+&nandcs {
+	brcm,nand-ecc-use-strap;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* FRITZ!OS "nvram" (urlader env mtd5) */
+		partition@0 {
+			label = "nvram";
+			reg = <0x0 0x20000>;
+			read-only;
+		};
+
+		/* kernel slot 0 (urlader env mtd1, FRITZ!OS "reserved-kernel" while linux_fs_start=1): OpenWrt later */
+		partition@20000 {
+			label = "kernel";
+			reg = <0x20000 0x400000>;
+		};
+
+		/* kernel slot 1 (urlader env mtd4): FRITZ!OS */
+		partition@420000 {
+			label = "kernel-fritzos";
+			reg = <0x420000 0x400000>;
+			read-only;
+		};
+
+		/* UBI (urlader env mtd6): avm_filesys_0/1, avm_config, avm_userdata */
+		partition@820000 {
+			label = "ubi";
+			reg = <0x820000 0x1f0e0000>;
+		};
+
+		/* FRITZ!OS "urlader" (urlader env mtd2) */
+		partition@1f900000 {
+			label = "urlader";
+			reg = <0x1f900000 0x200000>;
+			read-only;
+		};
+
+		/* FRITZ!OS "nand-tffs" (urlader env mtd3) */
+		partition@1fb00000 {
+			label = "tffs";
+			reg = <0x1fb00000 0x400000>;
+			read-only;
+		};
+		/* 0x1ff00000-0x20000000 (1 MiB) not in any FRITZ!OS partition: not exposed */
+	};
+};
+
+/* SF2 switch MDIO (switch base 0x80080000 + 0x403c0); same bit layout as UniMAC MDIO.
+ * Port map from FRITZ!OS: SF2 ports 0-2 = PHY 8-10 (eth1-3), SF2 port 3 = PHY 11 via crossbar ext 4 (eth4),
+ * PHY 12 (single GPHY) goes to the runner via crossbar ext 1 (eth0). No clock-frequency: keep the HW divider. */
+&{/axi@80000000} {
+	mdio: mdio@c03c0 {
+		compatible = "brcm,unimac-mdio";
+		reg = <0xc03c0 0x8>;
+		reg-names = "mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		phy8: ethernet-phy@8 { reg = <8>; };
+		phy9: ethernet-phy@9 { reg = <9>; };
+		phy10: ethernet-phy@a { reg = <10>; };
+		phy11: ethernet-phy@b { reg = <11>; };
+		/* single GPHY: WAN, powered by the runner driver (off until eth1 is up), so it is
+		 * named by ID instead of being found by a scan */
+		phy12: ethernet-phy@c {
+			compatible = "ethernet-phy-id600d.85c0", "ethernet-phy-ieee802.3-c22";
+			reg = <12>;
+		};
+	};
+
+	/* SF2 switch (mainline bcm_sf2 + b53 with the BCM63138 patch). Sub-blocks as on the 7445 (MDIO 0x403c0,
+	 * ACB 0x40600 confirmed from 63138_map_part.h; INTRL2 0x40340/0x40380 and FCB 0x40400 by analogy, dumped
+	 * read-only before the driver loads in test 23). Interrupts: INTERRUPT_ID_SF2_0/1 = hwirq 90/91.
+	 * Box ports: LAN 1-4 = SF2 ports 0-3 = PHY 8-11 (LAN 2 = port 1 confirmed; port 3 via crossbar ext 4).
+	 * CPU port 8 to runner EMAC1: 2 Gbit/s + pause (test 22), i.e. STS_OVERRIDE_IMP 0xfb. */
+	switch: ethernet-switch@80000 {
+		compatible = "brcm,bcm63138-switch";
+		reg = <0x80000 0x40000>,
+		      <0xc0000 0x1a0>,
+		      <0xc0340 0x30>,
+		      <0xc0380 0x30>,
+		      <0xc0400 0x34>,
+		      <0xc0600 0x208>;
+		reg-names = "core", "reg", "intrl2_0", "intrl2_1", "fcb", "acb";
+		interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
+		brcm,num-gphy = <4>;
+		brcm,num-rgmii-ports = <0>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				label = "lan1";
+				phy-mode = "internal";
+				phy-handle = <&phy8>;
+			};
+
+			port@1 {
+				reg = <1>;
+				label = "lan2";
+				phy-mode = "internal";
+				phy-handle = <&phy9>;
+			};
+
+			port@2 {
+				reg = <2>;
+				label = "lan3";
+				phy-mode = "internal";
+				phy-handle = <&phy10>;
+			};
+
+			port@3 {
+				reg = <3>;
+				label = "lan4";
+				phy-mode = "internal";
+				phy-handle = <&phy11>;
+			};
+
+			port@8 {
+				reg = <8>;
+				phy-mode = "internal";
+				ethernet = <&runner>;
+
+				fixed-link {
+					speed = <1000>;
+					full-duplex;
+					pause;
+				};
+			};
+		};
+	};
+
+	/* Runner (RDP) block, bcm63138-runner test driver. Interrupt: runner interrupt 0 (CPU RX ring 0,
+	 * rdd_ring_init interrupt id 0) = INTERRUPT_ID_RUNNER_0 = hwirq 78 (63138_intr.h, FRITZ!OS "brcm_78",
+	 * edge as in FRITZ!OS). MAC: locally administered test address until the urlader MAC is read. */
+	runner: ethernet@200000 {
+		compatible = "brcm,bcm63138-runner";
+		/* sar: ATM/PTM SAR (63138_map_part.h SAR_PHYS_BASE), used for the DSL WAN */
+		reg = <0x200000 0x100000>, <0x4000 0x2000>;
+		reg-names = "runner", "sar";
+		/* RDP power cycle at probe: PMB bus 1, device 7 */
+		brcm,pmb = <&pmb1>;
+		interrupts = <GIC_SPI 46 IRQ_TYPE_EDGE_RISING>;
+		local-mac-address = [02 63 13 80 00 01];
+
+		/* GbE WAN: runner EMAC0, crossbar internal port 2 <- external port 1 = single GPHY (PHY 12),
+		 * as FRITZ!OS (crossbar 0x44, set by bcm_sf2). Registered after the switch conduit:
+		 * eth0 = conduit, eth1 = WAN. */
+		wan {
+			phy-handle = <&phy12>;
+			phy-mode = "internal";
+			local-mac-address = [02 63 13 80 00 02];
+			/* power control of PHY 12: sphy_ctrl in the switch's REG block (+0x2c) */
+			brcm,sphy-ctrl = <&switch 0x2c>;
+		};
+
+		/* DSL WAN (PTM): SAR port 0 <-> DSL BBH <-> runner WAN0, ptm0. SAR power over PMB bus 1
+		 * (pmb1, device 6). Link state comes from bcm63138-dsl. */
+		dsl {
+			local-mac-address = [02 63 13 80 00 03];
+			brcm,pmb = <&pmb1>;
+		};
+	};
+
+	/* DSL PHY, bcm63138-dsl (dts/bcm63138-dsl.dtsi with the memory above). Booted only on request
+	 * (debugfs "boot"), never at probe. */
+	dsl: dsl@656000 {
+		compatible = "brcm,bcm63138-dsl";
+		reg = <0x656000 0x1000>, <0x700000 0x84000>;
+		reg-names = "phy", "lmem";
+		interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;	/* INTERRUPT_ID_VDSL = 72 */
+		memory-region = <&dsl_phy_mem>, <&dsl_phy_lowmem>;
+		memory-region-names = "phy", "lowmem";
+		brcm,pmb = <&pmb0>;
+		brcm,dual-phy-mips;
+		firmware-name = "adsl_phy_anxa.bin";
+		brcm,afe-ids = <0x60800100 0x50808100>;
+		ld-relay-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+		gfast-ld-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
+	};
+};

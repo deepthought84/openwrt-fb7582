@@ -1,0 +1,150 @@
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -98,6 +98,7 @@
+ {
+ 	switch (priv->type) {
+ 	case BCM4908_DEVICE_ID:
++	case BCM63138_DEVICE_ID:
+ 	case BCM7445_DEVICE_ID:
+ 		return port == 8 ? CORE_STS_OVERRIDE_IMP :
+ 				   CORE_STS_OVERRIDE_GMIIP_PORT(port);
+@@ -204,6 +205,12 @@
+ 	struct bcm_sf2_priv *priv = bcm_sf2_to_priv(ds);
+ 	u32 reg;
+ 
++	/* The BCM63138's single GPHY is not a switch PHY: the crossbar
++	 * routes it to the GbE WAN MAC of the runner, whose driver owns it.
++	 */
++	if (priv->type == BCM63138_DEVICE_ID)
++		return;
++
+ 	reg = reg_readl(priv, REG_SPHY_CNTRL);
+ 	if (enable) {
+ 		reg |= PHY_RESET;
+@@ -529,6 +536,21 @@
+ 		else if (WARN(1, "Invalid port mode\n"))
+ 			return;
+ 		break;
++	case BCM63138_DEVICE_ID:
++		/* Port 3 takes the quad GPHY's fourth PHY, the runner (GbE WAN MAC)
++		 * the single GPHY, port 4 is left on the (unused) SERDES.
++		 */
++		reg &= ~(mask << (CROSSBAR_BCM63138_INT_P3 * priv->num_crossbar_ext_bits));
++		if (priv->int_phy_mask & BIT(3))
++			reg |= CROSSBAR_BCM63138_EXT_GPHY3 <<
++			       (CROSSBAR_BCM63138_INT_P3 * priv->num_crossbar_ext_bits);
++		reg &= ~(mask << (CROSSBAR_BCM63138_INT_P4 * priv->num_crossbar_ext_bits));
++		reg |= CROSSBAR_BCM63138_EXT_SERDES <<
++		       (CROSSBAR_BCM63138_INT_P4 * priv->num_crossbar_ext_bits);
++		reg &= ~(mask << (CROSSBAR_BCM63138_INT_RUNNER * priv->num_crossbar_ext_bits));
++		reg |= CROSSBAR_BCM63138_EXT_GPHY4 <<
++		       (CROSSBAR_BCM63138_INT_RUNNER * priv->num_crossbar_ext_bits);
++		break;
+ 	default:
+ 		return;
+ 	}
+@@ -871,7 +893,8 @@
+ 
+ 	reg = LINK_STS;
+ 	if (port == 8) {
+-		if (priv->type == BCM4908_DEVICE_ID)
++		if (priv->type == BCM4908_DEVICE_ID ||
++		    priv->type == BCM63138_DEVICE_ID)
+ 			reg |= GMII_SPEED_UP_2G;
+ 		reg |= MII_SW_OR;
+ 	} else {
+@@ -1294,6 +1317,33 @@
+ 
+ };
+ 
++/* BCM63138: SWITCH_REG block as in Broadcom's 63138_map_part.h (EthernetSwitchReg) */
++static const u16 bcm_sf2_63138_reg_offsets[] = {
++	[REG_SWITCH_CNTRL]	= 0x00,
++	[REG_SWITCH_STATUS]	= 0x04,
++	[REG_DIR_DATA_WRITE]	= 0x08,
++	[REG_DIR_DATA_READ]	= 0x0c,
++	[REG_SWITCH_REVISION]	= 0x18,
++	[REG_PHY_REVISION]	= 0x1c,
++	[REG_SPHY_CNTRL]	= 0x2c,
++	[REG_CROSSBAR]		= 0xac,
++	[REG_RGMII_11_CNTRL]	= 0xc8,
++	[REG_LED_0_CNTRL]	= 0x90,
++	[REG_LED_1_CNTRL]	= 0x94,
++	[REG_LED_2_CNTRL]	= 0x98,
++	[REG_LED_3_CNTRL]	= 0x9c,
++	[REG_LED_4_CNTRL]	= 0xa0,
++};
++
++static const struct bcm_sf2_of_data bcm_sf2_63138_data = {
++	.type		= BCM63138_DEVICE_ID,
++	.core_reg_align	= 0,
++	.reg_offsets	= bcm_sf2_63138_reg_offsets,
++	.num_cfp_rules	= 256,
++	.num_crossbar_int_ports = 3,
++	.num_crossbar_ext_bits = 3,
++};
++
+ static const struct bcm_sf2_of_data bcm_sf2_4908_data = {
+ 	.type		= BCM4908_DEVICE_ID,
+ 	.core_reg_align	= 0,
+@@ -1354,6 +1404,9 @@
+ 	{ .compatible = "brcm,bcm4908-switch",
+ 	  .data = &bcm_sf2_4908_data
+ 	},
++	{ .compatible = "brcm,bcm63138-switch",
++	  .data = &bcm_sf2_63138_data
++	},
+ 	{ .compatible = "brcm,bcm7445-switch-v4.0",
+ 	  .data = &bcm_sf2_7445_data
+ 	},
+--- a/drivers/net/dsa/bcm_sf2_regs.h
++++ b/drivers/net/dsa/bcm_sf2_regs.h
+@@ -60,6 +60,14 @@
+ #define CROSSBAR_BCM4908_EXT_GPHY4	1
+ #define CROSSBAR_BCM4908_EXT_RGMII	2
+ 
++/* BCM63138: 5x3 crossbar, 3 bits per internal port (Broadcom bcmenet_runner.c muxInt2SwPort) */
++#define CROSSBAR_BCM63138_INT_P3	0
++#define CROSSBAR_BCM63138_INT_P4	1
++#define CROSSBAR_BCM63138_INT_RUNNER	2
++#define CROSSBAR_BCM63138_EXT_SERDES	0
++#define CROSSBAR_BCM63138_EXT_GPHY4	1
++#define CROSSBAR_BCM63138_EXT_GPHY3	4
++
+ /* Relative to REG_LED_*_CNTRL (BCM7278, BCM7445) */
+ #define  LED_CNTRL_NO_LINK_ENCODE_SHIFT		0
+ #define  LED_CNTRL_M10_ENCODE_SHIFT		2
+--- a/drivers/net/dsa/b53/b53_common.c
++++ b/drivers/net/dsa/b53/b53_common.c
+@@ -3090,6 +3090,21 @@
+ 		.arl_ops = &b53_arl_ops_95,
+ 	},
+ 	{
++		/* SF2 in the BCM63138 (FRITZ!Box 7582 port): GPHY ports 0-3 + IMP 8 */
++		.chip_id = BCM63138_DEVICE_ID,
++		.dev_name = "BCM63138",
++		.vlans = 4096,
++		.enabled_ports = 0x10f,
++		.arl_bins = 4,
++		.arl_buckets = 1024,
++		.imp_port = 8,
++		.vta_regs = B53_VTA_REGS,
++		.duplex_reg = B53_DUPLEX_STAT_GE,
++		.jumbo_pm_reg = B53_JUMBO_PORT_MASK,
++		.jumbo_size_reg = B53_JUMBO_MAX_SIZE,
++		.arl_ops = &b53_arl_ops_95,
++	},
++	{
+ 		.chip_id = BCM7445_DEVICE_ID,
+ 		.dev_name = "BCM7445",
+ 		.vlans	= 4096,
+--- a/drivers/net/dsa/b53/b53_priv.h
++++ b/drivers/net/dsa/b53/b53_priv.h
+@@ -73,6 +73,7 @@
+ 
+ enum {
+ 	BCM4908_DEVICE_ID = 0x4908,
++	BCM63138_DEVICE_ID = 0x63138,
+ 	BCM5325_DEVICE_ID = 0x25,
+ 	BCM5365_DEVICE_ID = 0x65,
+ 	BCM5389_DEVICE_ID = 0x89,

@@ -1,0 +1,6 @@
+# BACKEND=avm      -> module for AVM's 4.1.38 kernel (test stage, replaces adsldd.ko)
+# BACKEND=mainline -> DT platform driver for a mainline/OpenWrt kernel (default)
+BACKEND ?= mainline
+obj-m += bcm63138_dsl.o
+bcm63138_dsl-y := dsl_proto.o dsl_core.o dsl_debugfs.o dsl_$(BACKEND).o
+bcm63138_dsl-$(if $(filter mainline,$(BACKEND)),y) += dsl_pmc.o dsl_sysfs.o

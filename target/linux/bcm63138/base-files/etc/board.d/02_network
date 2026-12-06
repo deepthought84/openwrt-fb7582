@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+avm,fritzbox-7582)
+	# WAN = DSL: PPPoE on the runner's PTM netdev ptm0 (link from bcm63138-dsl, started by /etc/init.d/dsl).
+	# Provider VLAN (e.g. ptm0.7 / ptm0.10) and login go into network.wan. eth1 (GbE WAN port) stays unused.
+	ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
+	ucidef_set_interface_wan "ptm0" "pppoe"
+	;;
+esac
+
+board_config_flush
+
+exit 0
