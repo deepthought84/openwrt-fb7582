@@ -10,7 +10,7 @@
 	compatible = "avm,fritzbox-7582", "brcm,bcm63138", "brcm,bcmbca";
 
 	chosen {
-		bootargs = "console=ttyS0,115200 earlycon panic=5 rdinit=/init";
+		bootargs = "console=ttyS0,115200 earlycon panic=5 softlockup_panic=1 hardlockup_panic=1 rdinit=/init";
 		stdout-path = &serial0;
 	};
 
@@ -281,4 +281,22 @@
 		ld-relay-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
 		gfast-ld-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
 	};
+};
+
+/* SoC watchdog in the legacy UBUS TIMER block (0xfffe8080): WatchDogDefCount at +0x28, WatchDogCtl at +0x2c
+ * (start 0xff00/0x00ff, stop 0xee00/0x00ee), counting at the 50 MHz peripheral clock; GPL 63138_map_part.h.
+ * Same layout as the bcm7038-wdt driver expects. procd feeds /dev/watchdog. */
+&{/ubus@fffe8000} {
+	watchdog@a8 {
+		compatible = "brcm,bcm6345-wdt";
+		reg = <0xa8 0x8>;
+		clocks = <&periph_clk>;
+	};
+};
+
+/* Without this the PL310 may serve dma_alloc_coherent() memory from stale L2 lines (filled by speculative
+ * fetches through the cacheable lowmem mapping): the runner RX ring looked empty while it was full, RX stood
+ * still for ~2 s (proven 2026-12-27 by discarding just that line). */
+&L2 {
+	arm,shared-override;
 };
