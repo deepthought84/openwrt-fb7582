@@ -229,15 +229,23 @@ typedef spinlock_t bdmf_fastlock;
  * \param[in]   plock   Fastlock handle
  * \param[out]   flags   IRQ flags to save
  */
+extern void rdp_crumb(const char *what, unsigned int line);
 #define bdmf_fastlock_lock_irq(plock, flags)               \
-    spin_lock_irqsave(plock, flags)
+    do { \
+        rdp_crumb("lock wait", __LINE__); \
+        spin_lock_irqsave(plock, flags); \
+        rdp_crumb("lock held", __LINE__); \
+    } while (0)
 
 /** Release fast lock in interrupt level
  * \param[in]   plock   Fastlock handle
  * \param[in]   flags   IRQ flags to restore
  */
 #define bdmf_fastlock_unlock_irq(plock, flags)             \
-    spin_unlock_irqrestore(plock, flags)
+    do { \
+        rdp_crumb("unlock", __LINE__); \
+        spin_unlock_irqrestore(plock, flags); \
+    } while (0)
 
 /** @} */
 

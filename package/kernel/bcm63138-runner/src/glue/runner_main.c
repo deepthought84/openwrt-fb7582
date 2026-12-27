@@ -31,12 +31,19 @@
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/interrupt.h>
+#include <linux/sched.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/task_stack.h>
+#include <linux/panic_notifier.h>
+#include <asm/irq_regs.h>
+#include <linux/workqueue.h>
 #include <linux/of_net.h>
 #include <linux/rtnetlink.h>
 #include <linux/math64.h>
 #include <linux/unaligned.h>
 #include <net/checksum.h>
 #include <linux/of_mdio.h>
+#include "flow.h"
 #include <linux/phy.h>
 #include <linux/of_address.h>
 
@@ -468,6 +475,18 @@ static int rx_ring_create(void)
 	rc = rdd_ring_init(RX_RING_ID, 0, rx_ring_phys, RX_ENTRIES, 16, RX_RING_ID, 0);
 	pr_info("rdp: rx ring %d: %d entries at %pad, %s, rdd rc %u\n", RX_RING_ID, RX_ENTRIES, &rx_ring_phys,
 		rx_zc ? "zero-copy page fragments" : "copy from one buffer area", rc);
+	/* Stock (bcmenet_runner.c) configures RX interrupt coalescing at 500us / 32 packets. This both
+	 * sets the per-ring policy AND starts the runner's coalescing flush-timer task
+	 * (CPU_RX_INTERRUPT_COALESCING_THREAD, number 39). Without this
+	 * call the driver still saw rare RX stalls (2026-12-26: enable=1, sts=0, frame present, NAPI idle);
+	 * with it a 14.5 min soak was clean. Why it helps is not proven: interrupts were already arriving
+	 * at ~6000/s without it, so the runner was not simply holding back partial batches. */
+	{
+		u32 icrc = rdd_cpu_rx_interrupt_coalescing_config(RX_RING_ID, 500, 32);
+
+		pr_info("rdp: rx interrupt coalescing ring %d: timeout=500us max_pkt=32 rc=%u\n",
+			RX_RING_ID, icrc);
+	}
 	return rc ? -EIO : 0;
 }
 
@@ -640,7 +659,10 @@ static void rdp_snapshot(void)
 /* ---- stage 4: network device ---- */
 struct rdp_net {
 	struct net_device *ndev;
-	struct napi_struct napi;
+	struct napi_struct napi;	/* drains the runner's CPU RX ring */
+	struct napi_struct fwd_napi;	/* rx_split: GRO, bridge/stack and TX of the frames queued by napi */
+	struct sk_buff_head fwdq;	/* napi -> fwd_napi */
+	struct sk_buff_head fwd_work;	/* private to fwd_napi */
 	unsigned int head;
 	int irq;
 	spinlock_t tx_lock;
@@ -649,11 +671,33 @@ struct rdp_net {
 
 static struct rdp_net *rnet;
 
+/* RX-stall diagnosis instrumentation (read-only; 2026-12-25). Non-atomic counters: an occasional
+ * SMP miscount is fine for diagnosis. Nothing here alters the datapath. */
+static u64 dbg_poll_calls, dbg_complete, dbg_recheck_true, dbg_recheck_sched, dbg_budget_hit, dbg_isr, dbg_recoveries;
+
 /* test 27: with the RX work in softirq on the interrupt core, the receiving process often shares that core
  * (RX 714-926 Mbit/s, core at 100%); RPS does not help (copy + GRO stay on that core). A NAPI thread is placed
  * by the scheduler away from the consumer: 950-954 Mbit/s (TCP line rate) in every run. */
 static bool napi_threaded = true;
 module_param(napi_threaded, bool, 0444);
+
+/* rx_split: split RX over two NAPI threads of this driver, one emptying the ring and one feeding the stack, so that
+ * both cores are used without RPS (whose second half runs in ksoftirqd, out of the driver's reach). RPS must stay off
+ * for these netdevs (platform hook packet-steering.sh), otherwise frames change cores twice. Writable: 0 = one thread;
+ * a switch under load may reorder a few frames. */
+static int rx_split = 2;
+/* 0 = off, 1 = all frames to the second thread (its core saturates at ~60 kpps with torrents: drops), 2 = only frames from
+ * DSL/WAN; frames from the LAN stay in the first thread. A direction never changes threads, so flows stay in order. */
+module_param(rx_split, int, 0644);
+#define FWDQ_LIMIT	4096
+static unsigned long long fwd_frames, fwd_drops;
+static unsigned int fwd_max;
+static int rxsplit_stat_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "frames %llu drops %llu queue_max %u limit %d\n", fwd_frames, fwd_drops, fwd_max, FWDQ_LIMIT);
+}
+static const struct kernel_param_ops rxsplit_stat_ops = { .get = rxsplit_stat_get };
+module_param_cb(rxsplit_stat, &rxsplit_stat_ops, NULL, 0444);
 
 /* GbE WAN: EMAC0 <- crossbar <- single GPHY (PHY 12). Upstream direction of the runner: CPU-TX queue of fast
  * runner B -> WAN channel 0 (RDD_WAN1_CHANNEL_BASE, Ethernet WAN), rate controller 0, queue 0, WAN flow 0.
@@ -677,6 +721,138 @@ static int prof;
 /* backpressure: stop the netdev queue while more than tx_qlimit frames wait in the EMAC1 queue 0 of the runner
  * (ingress - egress counter of its ETH TX queue descriptor); 0 = off */
 static int tx_qlimit = 64;
+/* DIAGNOSTIC flight recorder: the last steps of each core, printed by the surviving core on a panic (a core locked up
+ * with interrupts off cannot print its own backtrace on this SoC). */
+#define CRUMBS 32
+struct rdp_crumb_rec { u64 t; const char *what; unsigned int line; struct task_struct *task; };
+static struct rdp_crumb_rec crumbs[NR_CPUS][CRUMBS];
+static unsigned int crumb_pos[NR_CPUS];
+
+void rdp_crumb(const char *what, unsigned int line)
+{
+	unsigned long flags;
+	struct rdp_crumb_rec *c;
+	int cpu;
+
+	local_irq_save(flags);
+	cpu = smp_processor_id();
+	c = &crumbs[cpu][crumb_pos[cpu]++ % CRUMBS];
+	c->t = local_clock();
+	c->what = what;
+	c->line = line;
+	c->task = current;
+	local_irq_restore(flags);
+}
+
+static void rdp_crumb_dump(void)
+{
+	u64 now = local_clock();
+	int cpu, i;
+
+	pr_emerg("rdp: int_lock_irq %s, module text %px\n", spin_is_locked(&int_lock_irq) ? "LOCKED" : "free", rdp_crumb);
+	for_each_online_cpu(cpu) {
+		struct pt_regs *regs = per_cpu(__irq_regs, cpu);
+		struct task_struct *t = NULL;
+		unsigned int pos = READ_ONCE(crumb_pos[cpu]);
+
+		for (i = CRUMBS; i > 0; i--) {
+			struct rdp_crumb_rec *c = &crumbs[cpu][(pos - i) % CRUMBS];
+
+			if (!c->what)
+				continue;
+			t = c->task;
+			pr_emerg("rdp: cpu%d -%lld us %s:%u/%x task %px\n", cpu, div_s64((s64)(now - c->t), 1000), c->what,
+				 c->line, c->line, t);
+		}
+		if (regs && virt_addr_valid(regs))
+			pr_emerg("rdp: cpu%d in interrupt, interrupted pc %08lx lr %08lx sp %08lx\n", cpu, regs->ARM_pc,
+				 regs->ARM_lr, regs->ARM_sp);
+		if (cpu != raw_smp_processor_id() && t) {
+			/* kernel text/module addresses on the stack of the task last seen on that core (may include stale ones) */
+			unsigned long *w = task_stack_page(t), *end = (void *)w + THREAD_SIZE;
+
+			if ((unsigned long *)regs > w && (unsigned long *)regs < end)
+				w = (unsigned long *)regs;
+			for (i = 0, w++; w < end && i < 100; w++)
+				if (*w >= MODULES_VADDR && *w < PAGE_OFFSET + SZ_16M) {
+					pr_emerg("rdp: cpu%d stack %px: %08lx\n", cpu, w, *w);
+					i++;
+				}
+		}
+	}
+}
+
+static int rdp_panic(struct notifier_block *nb, unsigned long ev, void *p)
+{
+	rdp_crumb_dump();
+	return NOTIFY_DONE;
+}
+static struct notifier_block rdp_panic_nb = { .notifier_call = rdp_panic, .priority = INT_MAX };
+
+/* DIAGNOSTIC: a 100 ms timer on each core watches the other one. The panic notifier alone is too late (2026-12-26 20:42: the
+ * box was reset before the panic). After 2 s of silence dump both recorders, after 5 s show whether the silent core still
+ * makes steps (live loop) or none at all (stuck on one instruction or in code without recorder calls). */
+static struct hrtimer beat_timer[NR_CPUS];
+static u64 beat[NR_CPUS];
+static unsigned int beat_state[NR_CPUS], beat_pos[NR_CPUS];
+
+static enum hrtimer_restart beat_fn(struct hrtimer *t)
+{
+	int cpu = smp_processor_id(), o;
+	struct pt_regs *regs = get_irq_regs();
+	u64 now = local_clock();
+
+	WRITE_ONCE(beat[cpu], now);
+	rdp_crumb("tick, interrupted pc", regs ? regs->ARM_pc : 0);
+	for_each_online_cpu(o) {
+		s64 silent = now - READ_ONCE(beat[o]);
+
+		if (o == cpu || !READ_ONCE(beat[o]))
+			continue;
+		if (silent < 1000000000LL) {
+			if (beat_state[o])
+				pr_emerg("rdp: cpu%d is back\n", o);
+			beat_state[o] = 0;
+		} else if (silent >= 2000000000LL && !beat_state[o]) {
+			beat_state[o] = 1;
+			beat_pos[o] = READ_ONCE(crumb_pos[o]);
+			pr_emerg("rdp: cpu%d SILENT for %lld ms, seen by cpu%d\n", o, div_s64(silent, 1000000), cpu);
+			rdp_crumb_dump();
+		} else if (silent >= 5000000000LL && beat_state[o] == 1) {
+			beat_state[o] = 2;
+			pr_emerg("rdp: cpu%d still silent, %u recorder steps since the first dump, int_lock_irq %s\n", o,
+				 READ_ONCE(crumb_pos[o]) - beat_pos[o], spin_is_locked(&int_lock_irq) ? "LOCKED" : "free");
+		}
+	}
+	hrtimer_forward_now(t, ms_to_ktime(100));
+	return HRTIMER_RESTART;
+}
+
+static void beat_start(void *unused)
+{
+	struct hrtimer *t = &beat_timer[smp_processor_id()];
+
+	hrtimer_start(t, ms_to_ktime(100), HRTIMER_MODE_REL_PINNED_HARD);
+}
+
+/* self test: keep core 0 busy with interrupts off for 2.6 s (the lockup detector needs ~10 s) */
+static void beat_test_spin(void *unused)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	rdp_crumb("SELF TEST", 0);
+	mdelay(2600);
+	local_irq_restore(flags);
+}
+
+static int beat_test_set(const char *val, const struct kernel_param *kp)
+{
+	return smp_call_function_single(0, beat_test_spin, NULL, 1);
+}
+static const struct kernel_param_ops beat_test_ops = { .set = beat_test_set };
+module_param_cb(beat_test, &beat_test_ops, NULL, 0200);
+
 module_param(tx_qlimit, int, 0644);
 static u32 txq_off;	/* RDP offset of the EMAC1 queue 0 descriptor */
 static unsigned long long tx_stops, tx_occ_max;
@@ -694,7 +870,10 @@ static u32 mib_tx(void)
 
 static u32 txq_occ(void)
 {
-	return (u32)atomic_read(&tx_sent) - (mib_tx() - mib_base);
+	s32 o = (u32)atomic_read(&tx_sent) - (mib_tx() - mib_base);
+
+	/* seen at -1 on the box: must not look like a full queue */
+	return o > 0 ? o : 0;
 }
 
 /* called while stopped: if EMAC1 made no progress for ~3 ms the rest was lost: resync */
@@ -945,12 +1124,84 @@ static void rx_give_back(unsigned int head)
 	d[2] = cpu_to_be32(rx_addr(head) & 0x7fffffff);
 }
 
+static unsigned long fwd_last;	/* jiffies of the last fwd poll */
+/* hand a poll's worth of frames to fwd_napi; a full queue drops here instead of growing without bound */
+static void fwd_enqueue(struct rdp_net *rn, struct sk_buff_head *list)
+{
+	unsigned int n = skb_queue_len(list), qlen;
+	unsigned long flags;
+
+	if (!n)
+		return;
+	spin_lock_irqsave(&rn->fwdq.lock, flags);
+	qlen = skb_queue_len(&rn->fwdq);
+	if (qlen + n <= FWDQ_LIMIT) {
+		skb_queue_splice_tail_init(list, &rn->fwdq);
+		qlen += n;
+		fwd_frames += n;
+	}
+	spin_unlock_irqrestore(&rn->fwdq.lock, flags);
+	if (qlen > fwd_max)
+		fwd_max = qlen;
+	if (!skb_queue_empty(list)) {
+		fwd_drops += n;
+		if (printk_ratelimit())
+			pr_warn("rdp: fwd queue full: qlen %u, last poll %u ms ago, napi state %lx, thread state %x cpu %u, eth0 %s ptm0 %s\n",
+				qlen, jiffies_to_msecs(jiffies - fwd_last), rn->fwd_napi.state,
+				rn->fwd_napi.thread ? READ_ONCE(rn->fwd_napi.thread->__state) : 0,
+				rn->fwd_napi.thread ? task_cpu(rn->fwd_napi.thread) : 99,
+				netif_queue_stopped(rn->ndev) ? "stopped" : "ok",
+				rptm_ndev && netif_queue_stopped(rptm_ndev) ? "stopped" : "ok");
+		rn->ndev->stats.rx_dropped += n;
+		__skb_queue_purge(list);
+	}
+	/* sets NAPI_STATE_MISSED if fwd_napi is just completing, so no frame is left behind */
+	napi_schedule(&rn->fwd_napi);
+}
+
+static int rdp_fwd_poll(struct napi_struct *napi, int budget)
+{
+	struct rdp_net *rn = container_of(napi, struct rdp_net, fwd_napi);
+	int done = 0;
+
+	fwd_last = jiffies;
+	rdp_crumb("fwd poll", 0);
+	while (done < budget) {
+		struct sk_buff *skb = __skb_dequeue(&rn->fwd_work);
+
+		if (!skb) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&rn->fwdq.lock, flags);
+			skb_queue_splice_tail_init(&rn->fwdq, &rn->fwd_work);
+			spin_unlock_irqrestore(&rn->fwdq.lock, flags);
+			skb = __skb_dequeue(&rn->fwd_work);
+			if (!skb)
+				break;
+		}
+		done++;
+		if (netif_running(skb->dev))	/* eth1/ptm0 may have been closed meanwhile */
+			napi_gro_receive(napi, skb);
+		else
+			dev_kfree_skb_any(skb);
+	}
+	rdp_crumb("fwd poll end", done);
+	if (done < budget)
+		napi_complete_done(napi, done);
+	return done;
+}
+
 static int rdp_poll(struct napi_struct *napi, int budget)
 {
 	struct rdp_net *rn = container_of(napi, struct rdp_net, napi);
 	struct net_device *ndev = rn->ndev;
+	int split = READ_ONCE(rx_split);
+	struct sk_buff_head list;
 	int done = 0;
 
+	__skb_queue_head_init(&list);
+	dbg_poll_calls++;
+	rdp_crumb("rx poll", rn->head);
 	while (done < budget && rx_ready(rn->head)) {
 		__be32 *d = &rx_ring[rn->head * 4];
 		u32 len, w0;
@@ -1053,11 +1304,15 @@ static int rdp_poll(struct napi_struct *napi, int budget)
 			rxdev->stats.rx_dropped++;
 			continue;
 		}
+		if (rxdev == rptm_ndev || (rxdev == ndev && !strip))
+			fc_rx(skb->data, skb->len, (w0 >> 14) & 0x1f, rxdev == ndev);
 		/* the runner hands frames over without FCS (test 14: length = frame w/o CRC) */
 		skb->protocol = eth_type_trans(skb, rxdev);
 		rxdev->stats.rx_packets++;
 		rxdev->stats.rx_bytes += skb->len;
-		if (rx_prof) {
+		if (split == 1 || (split && rxdev != ndev)) {
+			__skb_queue_tail(&list, skb);
+		} else if (rx_prof) {
 			u64 t = bcm63138_ns();
 
 			napi_gro_receive(napi, skb);
@@ -1067,15 +1322,33 @@ static int rdp_poll(struct napi_struct *napi, int budget)
 			napi_gro_receive(napi, skb);
 		}
 	}
+	rdp_crumb("rx enqueue", done);
+	fwd_enqueue(rn, &list);
+	rdp_crumb("rx poll end", done);
 	if (done < budget && napi_complete_done(napi, done)) {
-		rdd_interrupt_clear(0, 0);
+		dbg_complete++;
+		/* Re-enable the interrupt but DO NOT clear it first. The ISR disabled the runner interrupt
+		 * while we drained, so any frame that arrived meanwhile set its status bit with the line held
+		 * low. Enabling now, with that status intact, drives the aggregated line high -> the edge-
+		 * triggered GIC raises a fresh interrupt for it. The OLD code cleared here *before* enabling,
+		 * erasing that status, so no edge was raised and the frame could sit unserviced: that is the
+		 * lost interrupt behind the freezes. Mirrors stock bcmeapi_napi_post, which enables w/o clear. */
 		rdd_interrupt_unmask(0, 0);
-		/* edge interrupt: a frame that arrived before the clear raised no new edge */
-		if (rx_ready(rn->head) && napi_schedule_prep(napi)) {
+		/* Secondary net = stock's ring-not-empty re-check: if a frame is already visible, re-poll with
+		 * the interrupt disabled again (stock's ring-not-empty branch). dma_rmb so the descriptor is
+		 * visible to rx_ready. The enable-without-clear above is the primary guarantee; this covers the
+		 * window where the runner set status just as we complete, before its edge is delivered. */
+		dma_rmb();
+		if (rx_ready(rn->head)) {
+			dbg_recheck_true++;
+			dbg_recheck_sched++;
 			rdd_interrupt_mask(0, 0);
-			__napi_schedule(napi);
+			rdd_interrupt_clear(0, 0);
+			napi_schedule(napi);
 		}
 	}
+	if (done >= budget)
+		dbg_budget_hit++;
 	return done;
 }
 
@@ -1083,6 +1356,12 @@ static irqreturn_t rdp_isr(int irq, void *dev_id)
 {
 	struct rdp_net *rn = dev_id;
 
+	dbg_isr++;
+	rdp_crumb("isr", 0);
+	/* Standard NAPI: disable the runner interrupt so it will not re-fire while we drain, clear/ack
+	 * the current assertion, then schedule the poll. The completion re-enables. Keeping the source
+	 * disabled during the drain holds the aggregated line quiet, which is what makes the edge-
+	 * triggered GIC reliable (no rapid toggling to lose edges against). */
 	rdd_interrupt_mask(0, 0);
 	rdd_interrupt_clear(0, 0);
 	napi_schedule(&rn->napi);
@@ -1168,6 +1447,7 @@ done:
 
 static enum hrtimer_restart tx_timer_fn(struct hrtimer *t)
 {
+	rdp_crumb("tx timer", 0);
 	if (rnet && tx_qlimit && txq_occ() >= tx_qlimit / 2 && !txq_stalled()) {
 		hrtimer_forward_now(t, ns_to_ktime(15000));
 		return HRTIMER_RESTART;
@@ -1181,23 +1461,207 @@ static enum hrtimer_restart tx_timer_fn(struct hrtimer *t)
  * It runs while at least one of the two is up (open/stop run under RTNL, so a plain counter suffices). */
 static int rx_users;
 
+/* --- RX-stall observer (read-only diagnosis). Runs at 1 Hz while RX is up. When a frame is ready
+ * (CPU owns the head descriptor) but head has not advanced and NAPI is NOT scheduled, we are stalled;
+ * dump the runner IRQ mask + pending vector + head descriptor + NAPI state so we can tell a LOST-EDGE
+ * (unmasked, not pending, work waiting, unscheduled) from a STUCK-MASKED state. Touches nothing in the
+ * datapath - no clear/mask/unmask/schedule. The pr_err lines land in the kernel log, which ramoops
+ * preserves across the reach-wdt warm reboot (and the trip-time snapshot's dmesg/logread). --- */
+static struct delayed_work dbg_stall_work;
+static unsigned int dbg_last_head;
+static int dbg_stuck;
+static bool dbg_dumped;
+
+static void dbg_stall_check(struct work_struct *w)
+{
+	unsigned int h = READ_ONCE(rnet->head);
+	bool ready = rx_ready(h);
+	bool sched = test_bit(NAPI_STATE_SCHED, &rnet->napi.state);
+
+	if (ready && h == dbg_last_head && !sched) {
+		if (++dbg_stuck >= 2 && !dbg_dumped) {
+			u8 mask = 0xff, vec = 0xff;
+			__be32 *d = &rx_ring[h * 4];
+
+			rdd_interrupt_mask_get(0, &mask);
+			rdd_interrupt_vector_get(0, &vec);
+			pr_err("rdp STALL head=%u ready=1 napi_sched=0 stuck=%d napi.state=0x%lx\n",
+			       h, dbg_stuck, rnet->napi.state);
+			pr_err("rdp STALL irq0 enable=0x%02x vector=0x%02x (sub0 enabled=%d pending=%d)\n",
+			       mask, vec, !!(mask & 1), !!(vec & 1));
+			pr_err("rdp STALL desc[%u]=%08x %08x %08x %08x\n", h,
+			       be32_to_cpu(d[0]), be32_to_cpu(d[1]), be32_to_cpu(d[2]), be32_to_cpu(d[3]));
+			pr_err("rdp STALL cnt poll=%llu complete=%llu recheck_true=%llu recheck_sched=%llu budget_hit=%llu isr=%llu\n",
+			       dbg_poll_calls, dbg_complete, dbg_recheck_true, dbg_recheck_sched,
+			       dbg_budget_hit, dbg_isr);
+			dbg_dumped = true;
+			/* INSURANCE: this should NEVER fire if the re-arm fix holds. If it does, recover the
+			 * datapath in place (restore the masked->unmasked invariant + kick NAPI) instead of
+			 * waiting for reach-wdt's whole-box reboot. The pr_err above makes any firing visible. */
+			dbg_recoveries++;
+			rdd_interrupt_clear(0, 0);
+			rdd_interrupt_unmask(0, 0);
+			napi_schedule(&rnet->napi);
+			pr_err("rdp STALL: recovery kicked (clear+unmask+napi_schedule); total recoveries=%llu\n",
+			       dbg_recoveries);
+			dbg_stuck = 0;
+		}
+	} else {
+		dbg_stuck = 0;
+		dbg_dumped = false;
+	}
+	dbg_last_head = h;
+	schedule_delayed_work(&dbg_stall_work, msecs_to_jiffies(1000));
+}
+
+/* DIAGNOSTIC: 2 ms history of the RX ring, taken by a timer on core 1. Freezes 150 ms after the first sign of
+ *  1 = head entry ready, NAPI idle, no progress over 3 samples (lost interrupt), or
+ *  2 = head entry empty but the next one filled, no progress over 3 samples (driver and runner out of step),
+ * then prints it and, for 1, wakes NAPI WITHOUT touching the interrupt registers. Not a fix: 150 ms are left on purpose
+ * so that the history shows whether the runner still raises interrupts while the ring fills. */
+#define RXREC 128
+#define RXREC_AFTER 75
+struct rxrec {
+	u64 t;
+	unsigned int head, isr, poll, complete;
+	u32 ring, drop, sts0, sts1, en0, en1, coal, armed;
+	u8 r0, r1, sched;
+};
+static struct rxrec rxrec[RXREC];
+static unsigned int rxrec_pos, rxrec_same, rxrec_left, rxrec_why, rxrec_dumps, rxrec_trig;
+static bool rxrec_frozen;
+static int rxrec_irq;
+static struct hrtimer rxrec_timer;
+static struct work_struct rxrec_work;
+
+static enum hrtimer_restart rxrec_fn(struct hrtimer *t)
+{
+	struct rxrec *r, *prev;
+	unsigned int why = 0;
+
+	hrtimer_forward_now(t, ms_to_ktime(2));
+	if (READ_ONCE(rxrec_frozen))
+		return HRTIMER_RESTART;
+	prev = &rxrec[(rxrec_pos - 1) % RXREC];
+	r = &rxrec[rxrec_pos % RXREC];
+	r->t = local_clock();
+	r->head = READ_ONCE(rnet->head);
+	r->sched = test_bit(NAPI_STATE_SCHED, &rnet->napi.state);
+	r->r0 = rx_ready(r->head);
+	r->r1 = rx_ready((r->head + 1) % RX_ENTRIES);
+	r->isr = dbg_isr;
+	r->poll = dbg_poll_calls;
+	r->complete = dbg_complete;
+	r->ring = rdp_rd(0x7500 + RX_RING_ID * 16);
+	r->drop = rdp_rd(0x7500 + RX_RING_ID * 16 + 8) & 0xffff;
+	r->sts0 = rdp_rd(RNR_REGS(0) + 0x8);
+	r->sts1 = rdp_rd(RNR_REGS(1) + 0x8);
+	r->en0 = rdp_rd(RNR_REGS(0) + 0xc);
+	r->en1 = rdp_rd(RNR_REGS(1) + 0xc);
+	r->coal = rdp_rd(INTERRUPT_COALESCING_CONFIG_TABLE_ADDRESS + RX_RING_ID * 4);
+	r->armed = rdp_rd(INTERRUPT_COALESCING_TIMER_PERIOD_ADDRESS);	/* period << 16 | armed */
+	if (rxrec_pos && r->head == prev->head) {
+		if (r->r0 && !r->sched)
+			why = 1;
+		else if (!r->r0 && r->r1)
+			why = 2;
+	}
+	rxrec_same = why ? rxrec_same + 1 : 0;
+	if (!rxrec_left && rxrec_same >= 2 && rxrec_dumps < 12) {
+		rxrec_why = why;
+		rxrec_trig = rxrec_pos;
+		rxrec_left = RXREC_AFTER;
+	}
+	rxrec_pos++;
+	if (rxrec_left && !--rxrec_left) {
+		WRITE_ONCE(rxrec_frozen, true);
+		schedule_work(&rxrec_work);
+	}
+	return HRTIMER_RESTART;
+}
+
+static void rxrec_dump(struct work_struct *w)
+{
+	unsigned int i, n = 0, h = READ_ONCE(rnet->head);
+	bool pend = false, act = false;
+	bool idle = rx_ready(h) && !test_bit(NAPI_STATE_SCHED, &rnet->napi.state);
+
+	for (i = 0; i < RX_ENTRIES; i++)
+		n += rx_ready(i);
+	irq_get_irqchip_state(rxrec_irq, IRQCHIP_STATE_PENDING, &pend);
+	irq_get_irqchip_state(rxrec_irq, IRQCHIP_STATE_ACTIVE, &act);
+	if (rxrec_why == 1 && idle) {
+		local_bh_disable();
+		napi_schedule(&rnet->napi);
+		local_bh_enable();
+	}
+	pr_err("rdp RXREC why=%u (1 no irq, 2 out of step, 3 test) head=%u filled=%u gic pending=%d active=%d woken=%d\n",
+	       rxrec_why, h, n, pend, act, rxrec_why == 1 && idle);
+	for (i = rxrec_pos > RXREC ? rxrec_pos - RXREC : 0; i != rxrec_pos; i++) {
+		struct rxrec *r = &rxrec[i % RXREC];
+		int d = i - rxrec_trig;
+
+		if (d < -12 || (d > 35 && d % 5))
+			continue;
+		pr_err("rdp RXREC %d t=%llu h=%u w=%u rdy=%u%u s=%u isr=%u p=%u c=%u drop=%u sts=%08x/%08x en=%08x/%08x co=%08x ar=%08x\n",
+		       d, div_u64(r->t, 1000), r->head, (r->ring >> 16) & 0x7ff, r->r0, r->r1, r->sched, r->isr, r->poll,
+		       r->complete, r->drop, r->sts0, r->sts1, r->en0, r->en1, r->coal, r->armed);
+	}
+	rxrec_dumps++;
+	rxrec_same = 0;
+	rxrec_pos = 0;
+	smp_wmb();
+	WRITE_ONCE(rxrec_frozen, false);
+}
+
+static void rxrec_start(void *unused)
+{
+	hrtimer_start(&rxrec_timer, ms_to_ktime(2), HRTIMER_MODE_REL_PINNED_HARD);
+}
+
+static int rxrec_test_set(const char *val, const struct kernel_param *kp)
+{
+	if (!rnet || !rx_users || rxrec_left || rxrec_frozen)
+		return -EBUSY;
+	rxrec_why = 3;
+	rxrec_trig = rxrec_pos;
+	WRITE_ONCE(rxrec_left, RXREC_AFTER);
+	return 0;
+}
+static const struct kernel_param_ops rxrec_test_ops = { .set = rxrec_test_set };
+module_param_cb(rxrec_test, &rxrec_test_ops, NULL, 0200);
+
 static void rx_start(void)
 {
 	if (rx_users++)
 		return;
+	napi_enable(&rnet->fwd_napi);
 	napi_enable(&rnet->napi);
 	rdd_interrupt_clear(0, 0);
 	rdd_interrupt_unmask(0, 0);
 	if (rx_ready(rnet->head))
 		napi_schedule(&rnet->napi);
+	dbg_stuck = 0;
+	dbg_dumped = false;
+	dbg_last_head = rnet->head;
+	schedule_delayed_work(&dbg_stall_work, msecs_to_jiffies(1000));
+	smp_call_function_single(num_online_cpus() - 1, rxrec_start, NULL, 1);
 }
 
 static void rx_stop(void)
 {
 	if (--rx_users)
 		return;
+	hrtimer_cancel(&rxrec_timer);
+	cancel_work_sync(&rxrec_work);
+	rxrec_left = 0;
+	rxrec_frozen = false;
+	cancel_delayed_work_sync(&dbg_stall_work);
 	rdd_interrupt_mask(0, 0);
 	napi_disable(&rnet->napi);
+	napi_disable(&rnet->fwd_napi);
+	skb_queue_purge(&rnet->fwdq);
+	__skb_queue_purge(&rnet->fwd_work);
 }
 
 static int rdp_open(struct net_device *ndev)
@@ -1221,6 +1685,17 @@ static const struct net_device_ops rdp_netdev_ops = {
 	.ndo_set_mac_address	= eth_mac_addr,
 	.ndo_validate_addr	= eth_validate_addr,
 };
+
+/* One core each: left to the scheduler both threads sometimes share a core (slightly lower throughput and higher latency
+ * peaks with a busy CPU). OpenWrt's packet_steering would reset this; the target's platform hook keeps it off. */
+static void rx_thread_setup(struct task_struct *t, unsigned int cpu)
+{
+	if (!t)
+		return;
+	set_user_nice(t, MIN_NICE);
+	if (rx_split && cpu_online(cpu))
+		set_cpus_allowed_ptr(t, cpumask_of(cpu));
+}
 
 static int rdp_net_create(struct platform_device *pdev, int irq)
 {
@@ -1248,7 +1723,10 @@ static int rdp_net_create(struct platform_device *pdev, int irq)
 	ndev->vlan_features = NETIF_F_SG | NETIF_F_HW_CSUM;
 	if (of_get_ethdev_address(pdev->dev.of_node, ndev))
 		eth_hw_addr_random(ndev);
+	skb_queue_head_init(&rn->fwdq);
+	__skb_queue_head_init(&rn->fwd_work);
 	netif_napi_add(ndev, &rn->napi, rdp_poll);
+	netif_napi_add(ndev, &rn->fwd_napi, rdp_fwd_poll);
 	txq_find();
 	hrtimer_setup(&tx_timer, tx_timer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	rdd_interrupt_mask(0, 0);
@@ -1264,8 +1742,17 @@ static int rdp_net_create(struct platform_device *pdev, int irq)
 		return rc;
 	}
 	rnet = rn;
+	INIT_DELAYED_WORK(&dbg_stall_work, dbg_stall_check);
+	INIT_WORK(&rxrec_work, rxrec_dump);
+	hrtimer_setup(&rxrec_timer, rxrec_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED_HARD);
+	rxrec_irq = irq;
 	if (napi_threaded && dev_set_threaded(ndev, NETDEV_NAPI_THREADED_ENABLED))
 		netdev_warn(ndev, "threaded NAPI not available\n");
+	/* All forwarded frames pass these threads. At normal priority any busy process slows it until the RX ring
+	 * overflows (4 CPU hogs: 330 instead of 460 Mbit/s, thousands of ring drops). FRITZ!OS runs its RX threads
+	 * as SCHED_RR 5; nice -20 gives the same throughput without the risk of starving the rest of the system. */
+	rx_thread_setup(rn->napi.thread, 0);
+	rx_thread_setup(rn->fwd_napi.thread, 1);
 	netdev_info(ndev, "runner netdev, irq %d, mac %pM, tag_port %d, threaded NAPI %d\n", irq, ndev->dev_addr,
 		    tag_port, napi_threaded);
 	return 0;
@@ -1566,6 +2053,8 @@ static enum hrtimer_restart ptm_timer_fn(struct hrtimer *t)
 {
 	u32 o = ptm_occ();
 
+	rdp_crumb("ptm timer", o);
+
 	if (o != ptm_occ_last) {
 		ptm_occ_last = o;
 		ptm_still = 0;
@@ -1573,7 +2062,7 @@ static enum hrtimer_restart ptm_timer_fn(struct hrtimer *t)
 		ptm_stalls++;
 		pr_warn_ratelimited("ptm: upstream queue stuck at %u frames for 50 ms\n", o);
 	}
-	if (ptm_qlimit && o >= ptm_qlimit / 2 && ptm_still < 500) {
+	if (ptm_qlimit && o >= ptm_qlimit / 2 && ptm_still < 500 && !READ_ONCE(fc_count)) {
 		hrtimer_forward_now(t, ns_to_ktime(100000));
 		return HRTIMER_RESTART;
 	}
@@ -1914,7 +2403,8 @@ static netdev_tx_t ptm_xmit(struct sk_buff *skb, struct net_device *ndev)
 
 		if (o > ptm_occ_max)
 			ptm_occ_max = o;
-		if (o >= ptm_qlimit) {
+		/* hardware flows fill this queue too: do not hold back the few CPU frames then */
+		if (o >= ptm_qlimit && !READ_ONCE(fc_count)) {
 			netif_stop_queue(ndev);
 			ptm_stops++;
 			ptm_occ_last = o;
@@ -2045,6 +2535,8 @@ static int rdp_stage4(struct platform_device *pdev, int irq)
 	pr_info("rdp: wan rc %d\n", rc);
 	rc = ptm_create(pdev);
 	pr_info("rdp: dsl rc %d\n", rc);
+	if (!rc)
+		pr_info("rdp: hardware forwarding available, rc %d\n", fc_init(rnet->ndev, rptm_ndev, PTM_WAN_FLOW));
 	return 0;
 }
 
@@ -2143,6 +2635,13 @@ static int rdp_power_cycle(struct device *dev)
 static int rdp_probe(struct platform_device *pdev)
 {
 	int rc = 0, irq;
+
+	atomic_notifier_chain_register(&panic_notifier_list, &rdp_panic_nb);
+	for_each_online_cpu(rc) {
+		hrtimer_setup(&beat_timer[rc], beat_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED_HARD);
+		smp_call_function_single(rc, beat_start, NULL, 1);
+	}
+	rc = 0;
 
 	dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	rdp_dummy_dev = &pdev->dev;

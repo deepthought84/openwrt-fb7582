@@ -842,7 +842,9 @@ BL_LILAC_RDD_ERROR_DTE bcm63138_rdd_tx_fill ( uint32_t xi_packet_size, BL_LILAC_
         t1 = bcm63138_ns();
 
     packet_ddr_ptr = g_runner_ddr_base_addr + bpm_buffer_number * g_bpm_buffer_size + g_ddr_headroom_size + LILAC_RDD_PACKET_DDR_OFFSET;
+    rdp_crumb ( "tx copy", bpm_buffer_number );
     fill ( packet_ddr_ptr, ctx );
+    rdp_crumb ( "tx dma clean", xi_packet_size );
     if ( prof )
         t2 = bcm63138_ns();
     bcm63138_runner_dma_clean( packet_ddr_ptr, xi_packet_size );
@@ -870,6 +872,7 @@ BL_LILAC_RDD_ERROR_DTE bcm63138_rdd_tx_fill ( uint32_t xi_packet_size, BL_LILAC_
     runner_cpu_wakeup_register.req_trgt = CPU_TX_PICO_THREAD_NUMBER >> 5;
     runner_cpu_wakeup_register.thread_num = CPU_TX_PICO_THREAD_NUMBER & 0x1f;
     runner_cpu_wakeup_register.urgent_req = LILAC_RDD_FALSE;
+    rdp_crumb ( "tx wakeup", 0 );
     RUNNER_REGS_0_CFG_CPU_WAKEUP_WRITE ( runner_cpu_wakeup_register );
 
     if ( prof )
@@ -923,7 +926,9 @@ BL_LILAC_RDD_ERROR_DTE bcm63138_rdd_tx_fill_us ( uint32_t xi_packet_size, uint32
     }
 
     packet_ddr_ptr = g_runner_ddr_base_addr + bpm_buffer_number * g_bpm_buffer_size + g_ddr_headroom_size + LILAC_RDD_PACKET_DDR_OFFSET;
+    rdp_crumb ( "tx copy", bpm_buffer_number );
     fill ( packet_ddr_ptr, ctx );
+    rdp_crumb ( "tx dma clean", xi_packet_size );
     bcm63138_runner_dma_clean( packet_ddr_ptr, xi_packet_size );
 
     wan_tx_pointers_entry_ptr = &( wan_tx_pointers_table_ptr->entry[ xi_wan_channel ][ xi_rate_controller ][ xi_queue ] );
@@ -951,6 +956,7 @@ BL_LILAC_RDD_ERROR_DTE bcm63138_rdd_tx_fill_us ( uint32_t xi_packet_size, uint32
     runner_cpu_wakeup_register.req_trgt = CPU_TX_FAST_THREAD_NUMBER >> 5;
     runner_cpu_wakeup_register.thread_num = CPU_TX_FAST_THREAD_NUMBER & 0x1f;
     runner_cpu_wakeup_register.urgent_req = LILAC_RDD_FALSE;
+    rdp_crumb ( "tx wakeup", 0 );
     RUNNER_REGS_1_CFG_CPU_WAKEUP_WRITE ( runner_cpu_wakeup_register );
 
     bdmf_fastlock_unlock_irq ( &int_lock_irq, flags );
