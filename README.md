@@ -1,3 +1,7 @@
+> **This is a fork with support for the AVM FRITZ!Box 7582** (Broadcom BCM63138): open DSL and Ethernet drivers with
+> hardware forwarding. Results, installation and setup: **[FRITZ!Box 7582 readme](target/linux/bcm63138/README.md)**.
+> This is not an official OpenWrt release.
+
 ![OpenWrt logo](include/logo.png)
 
 OpenWrt Project is a Linux operating system targeting embedded devices. Instead
